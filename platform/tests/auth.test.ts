@@ -3,6 +3,8 @@ import { describe, it, expect, vi, beforeEach } from "vitest";
 // --- Supabase mock with per-call result queue ---
 let singleResults: Array<{ data: any; error: any }> = [];
 let singleIdx = 0;
+// Captures every `.update(payload)` so tests can assert what was written.
+let updateCalls: any[] = [];
 
 function createChain() {
   const chain: any = {
@@ -13,7 +15,10 @@ function createChain() {
   };
   chain.select = vi.fn(() => chain);
   chain.insert = vi.fn(() => chain);
-  chain.update = vi.fn(() => chain);
+  chain.update = vi.fn((payload: any) => {
+    updateCalls.push(payload);
+    return chain;
+  });
   chain.delete = vi.fn(() => chain);
   chain.upsert = vi.fn(() => chain);
   chain.eq = vi.fn(() => chain);
@@ -103,6 +108,7 @@ beforeEach(() => {
   vi.clearAllMocks();
   singleResults = [];
   singleIdx = 0;
+  updateCalls = [];
 });
 
 // --- authOptions structure ---
@@ -263,6 +269,25 @@ describe("resetPassword", () => {
     singleResults = [{ data: null, error: { message: "not found" } }];
     const result = await resetPassword("bad", "newpass");
     expect(result.success).toBe(false);
+  });
+
+  // F-02: the JWT strategy has no `sessions` table to delete, so a reset must
+  // bump token_version to revoke already-issued tokens.
+  it("increments token_version to invalidate existing sessions", async () => {
+    singleResults = [
+      { data: { id: "u1", token_version: 4 }, error: null }, // find user by token
+    ];
+    const result = await resetPassword("tok", "newpass");
+    expect(result.success).toBe(true);
+    const pwUpdate = updateCalls.find((u) => "password_hash" in u);
+    expect(pwUpdate?.token_version).toBe(5);
+  });
+
+  it("treats a missing token_version as 0 (first reset bumps to 1)", async () => {
+    singleResults = [{ data: { id: "u1" }, error: null }];
+    await resetPassword("tok", "newpass");
+    const pwUpdate = updateCalls.find((u) => "password_hash" in u);
+    expect(pwUpdate?.token_version).toBe(1);
   });
 });
 

@@ -583,6 +583,16 @@ export const authOptions = {
           token.id = user.id;
           token.sub = user.id; // Ensure sub is also set for JWT
 
+          // Stamp the user's current session-invalidation counter so the
+          // session callback can refuse this token once a password reset
+          // bumps it (the JWT strategy has no server-side store to delete).
+          const { data: versionRow } = await supabaseAdmin
+            .from("users")
+            .select("token_version")
+            .eq("id", user.id)
+            .single();
+          token.tokenVersion = versionRow?.token_version ?? 0;
+
           debugAuth("Token updated", {
             tokenId: token.id,
             tokenSub: token.sub,
@@ -610,6 +620,31 @@ export const authOptions = {
           tokenSub: token.sub,
           sessionUserEmail: session.user.email,
         });
+
+        // Session invalidation (F-02). A password reset / forced logout bumps
+        // users.token_version; a JWT minted before that carries a stale version
+        // and must be refused — otherwise resetting a password leaves an
+        // already-issued (e.g. stolen) session valid for its full 30-day life.
+        // Checked before any side effect (org auto-join below writes rows).
+        const { data: versionRow } = await supabaseAdmin
+          .from("users")
+          .select("token_version")
+          .eq("id", token.sub)
+          .single();
+
+        const currentVersion = versionRow?.token_version ?? 0;
+        const tokenVersion = token.tokenVersion ?? 0;
+        if (currentVersion !== tokenVersion) {
+          debugAuth("Session rejected: token_version mismatch", {
+            tokenSub: token.sub,
+            tokenVersion,
+            currentVersion,
+          });
+          // Strip the user so getServerSession callers treat this as
+          // unauthenticated — every route guards on session?.user?.id.
+          session.user = undefined;
+          return session;
+        }
 
         session.user.id = token.sub;
 
@@ -1115,22 +1150,23 @@ export async function resetPassword(token: string, newPassword: string) {
 
     const passwordHash = await bcrypt.hash(newPassword, 12);
 
-    // Update password and clear reset token
+    // Update password, clear the reset token, and bump token_version so every
+    // JWT issued before this reset is rejected by the session callback. The
+    // strategy is JWT (no `sessions` table to delete), so this counter is the
+    // only thing that actually revokes a live session on reset.
     const { error: updateError } = await supabaseAdmin
       .from("users")
       .update({
         password_hash: passwordHash,
         password_reset_token: null,
         password_reset_expires: null,
+        token_version: (user.token_version ?? 0) + 1,
       })
       .eq("id", user.id);
 
     if (updateError) {
       throw updateError;
     }
-
-    // Invalidate all existing sessions
-    await supabaseAdmin.from("sessions").delete().eq("user_id", user.id);
 
     return { success: true };
   } catch (error) {

@@ -299,12 +299,14 @@ describe('authOptions.callbacks.session', () => {
 
   it('sets user id and loads orgs/prefs', async () => {
     singleResults = [
-      // getUserOrganizations select
+      // token_version check (F-02)
+      { data: { token_version: 0 }, error: null },
+      // user preferences/avatar select
       { data: { preferences: { language: 'en' }, theme_preference: 'dark', avatar_url: 'img.png' }, error: null },
     ];
     const result = await session({
       session: { user: { email: 'a@b.com' } },
-      token: { sub: 'u1' },
+      token: { sub: 'u1', tokenVersion: 0 },
     });
     expect(result.user.id).toBe('u1');
   });
@@ -315,5 +317,28 @@ describe('authOptions.callbacks.session', () => {
       token: {},
     });
     expect(result.user.id).toBeUndefined();
+  });
+
+  // F-02: a JWT minted before a password reset carries a stale token_version
+  // and must be refused, even though it is otherwise unexpired.
+  it('rejects a token whose version is stale (post password reset)', async () => {
+    singleResults = [{ data: { token_version: 1 }, error: null }];
+    const result = await session({
+      session: { user: { email: 'a@b.com' } },
+      token: { sub: 'u1', tokenVersion: 0 },
+    });
+    expect(result.user).toBeUndefined();
+  });
+
+  it('accepts a token whose version matches the current one', async () => {
+    singleResults = [
+      { data: { token_version: 3 }, error: null },
+      { data: { preferences: {}, theme_preference: 'system', avatar_url: null }, error: null },
+    ];
+    const result = await session({
+      session: { user: { email: 'a@b.com' } },
+      token: { sub: 'u1', tokenVersion: 3 },
+    });
+    expect(result.user.id).toBe('u1');
   });
 });
